@@ -1,0 +1,4 @@
+# Python dependencies for Layer 3 execution scripts.
+# Add packages here as scripts need them, then: pip install -r requirements.txt
+
+python-dotenv
