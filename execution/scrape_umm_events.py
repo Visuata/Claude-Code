@@ -23,11 +23,10 @@ echoed to stdout. Each event:
       "is_new":  bool   # not seen in a previous run (see --seen-store)
     }
 
-CALIBRATION NOTE: the UMM page could not be inspected from the build
-environment (no egress + bot protection), so parse_events() uses a *generic
-heuristic*: it locates German date strings and lifts the surrounding block.
-On the first real run, dump .tmp/umm_raw.html, look at the actual markup, and
-tighten the selectors in parse_events(). Then update the directive.
+Parsing is calibrated against the real UMM markup (each event is a
+`.events-vertical-big__item` card; see _parse_events_structured). A generic
+German-date heuristic remains as a fallback in case the site's markup changes,
+so the tool degrades gracefully instead of returning nothing.
 """
 
 from __future__ import annotations
@@ -38,11 +37,14 @@ import json
 import os
 import re
 import sys
+from datetime import date as _date
 from pathlib import Path
 
 # --- Config / paths -------------------------------------------------------
 
 DEFAULT_URL = os.environ.get("UMM_EVENTS_URL", "https://w2.umm.de/?id=391")
+# Relative links on the events page resolve against the canonical host.
+BASE_URL = "https://www.umm.de"
 TMP = Path(os.environ.get("TMP_DIR", ".tmp"))
 RAW_HTML_PATH = TMP / "umm_raw.html"
 DEFAULT_OUT = TMP / "events.json"
@@ -134,21 +136,118 @@ def _find_location(el, date: str) -> str:
     return best
 
 
-def parse_events(html: str) -> list[dict]:
-    """Best-guess extraction of events from the page HTML.
+def _abs_url(href: str) -> str:
+    if href and href.startswith("/"):
+        return BASE_URL + href
+    return href or ""
 
-    Heuristic (calibrate against real markup, see module docstring):
-      1. Parse the DOM.
-      2. Find text nodes containing a German date.
-      3. From each date's nearest sensible container, pull title / time /
-         location / detail link.
 
-    Returns a de-duplicated list preserving document order.
+# --- Structured extraction (calibrated against the real UMM markup) --------
+#
+# Each event on umm.de is a `.events-vertical-big__item` card with dedicated
+# classes:  .eventstartdate > (.eventday .eventmonth .eventyear),
+# .eventstarttime / .eventendtime > (.eventhour .eventminute),
+# h2.eventtitle > a,  and .eventlocation > .locationname .
+
+def _struct_date(item):
+    """Return (display_date 'DD.MM.YYYY', iso_or_None) from an event item."""
+    sd = item.find(class_="eventstartdate")
+    if not sd:
+        return "", None
+    d = sd.find(class_="eventday")
+    mo = sd.find(class_="eventmonth")
+    y = sd.find(class_="eventyear")
+    if not (d and mo and y):
+        return "", None
+    dd, mm, yy = (_clean(d.get_text()), _clean(mo.get_text()),
+                  _clean(y.get_text()))
+    display = f"{dd:0>2}.{mm:0>2}.{yy}"
+    try:
+        iso = _date(int(yy), int(mm), int(dd)).isoformat()
+    except ValueError:
+        iso = None
+    return display, iso
+
+
+def _struct_time(item) -> str:
+    """'14:30–16:30 Uhr' when a range exists, else '14:30 Uhr', else ''."""
+    def hm(scope):
+        if not scope:
+            return ""
+        h = scope.find(class_="eventhour")
+        m = scope.find(class_="eventminute")
+        if h and m:
+            return f"{_clean(h.get_text()):0>2}:{_clean(m.get_text()):0>2}"
+        return ""
+    start = hm(item.find(class_="eventstarttime"))
+    end = hm(item.find(class_="eventendtime"))
+    if start and end and start != end:
+        return f"{start}–{end} Uhr"
+    if start:
+        return f"{start} Uhr"
+    return ""
+
+
+def _struct_location(item) -> str:
+    el = item.find(class_="locationname") or item.find(class_="eventlocation")
+    if not el:
+        return ""
+    return re.sub(r"^Ort:\s*", "", _clean(el.get_text(" ")))
+
+
+def _parse_events_structured(soup) -> list[dict]:
+    events: list[dict] = []
+    seen_ids: set[str] = set()
+    for item in soup.select(".events-vertical-big__item"):
+        heading = item.find(class_="eventtitle")
+        link = heading.find("a", href=True) if heading else None
+        title = _clean(link.get_text()) if link else (
+            _clean(heading.get_text()) if heading else "")
+        if not title:
+            continue
+        display_date, iso = _struct_date(item)
+        ev_id = _make_id(title, display_date)
+        if ev_id in seen_ids:
+            continue
+        seen_ids.add(ev_id)
+        events.append({
+            "title": title,
+            "date": display_date,
+            "date_iso": iso or "",
+            "time": _struct_time(item),
+            "location": _struct_location(item),
+            "url": _abs_url(link["href"]) if link else "",
+            "id": ev_id,
+        })
+    return events
+
+
+def parse_events(html: str, include_past: bool = False) -> list[dict]:
+    """Extract events from the page HTML.
+
+    Primary path: the calibrated `.events-vertical-big__item` selectors.
+    Fallback: a generic German-date heuristic (used only if the structured
+    markup changed and yields nothing) so the tool degrades instead of dying.
+
+    Past events (date_iso before today) are dropped unless include_past.
     """
     from bs4 import BeautifulSoup  # imported lazily
 
     soup = BeautifulSoup(html, "html.parser")
 
+    events = _parse_events_structured(soup)
+    if not events:
+        events = _parse_events_heuristic(soup)
+
+    if not include_past:
+        today = _date.today().isoformat()
+        events = [e for e in events
+                  if not e.get("date_iso") or e["date_iso"] >= today]
+    return events
+
+
+def _parse_events_heuristic(soup) -> list[dict]:
+    """Generic fallback: find German dates and lift the surrounding block."""
     # Drop noise so heuristics don't latch onto nav/footer dates.
     for tag in soup(["script", "style", "nav", "footer", "header"]):
         tag.decompose()
@@ -199,9 +298,7 @@ def parse_events(html: str) -> list[dict]:
         time = _extract_time(text)
         location = _find_location(el, date)
 
-        href = link["href"] if link else ""
-        if href and href.startswith("/"):
-            href = "https://w2.umm.de" + href
+        href = _abs_url(link["href"]) if link else ""
 
         ev_id = _make_id(title, date)
         if ev_id in seen_ids:
@@ -250,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="File tracking previously seen event ids")
     ap.add_argument("--no-headless", action="store_true",
                     help="Show the browser window (debugging)")
+    ap.add_argument("--include-past", action="store_true",
+                    help="Keep events whose date is before today")
     args = ap.parse_args(argv)
 
     if args.html:
@@ -261,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         RAW_HTML_PATH.write_text(html, encoding="utf-8")
         print(f"[scrape] raw HTML saved to {RAW_HTML_PATH}", file=sys.stderr)
 
-    events = parse_events(html)
+    events = parse_events(html, include_past=args.include_past)
     events = annotate_new(events, Path(args.seen_store))
 
     out = Path(args.out)

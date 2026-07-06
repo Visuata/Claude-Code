@@ -22,8 +22,9 @@ seine WhatsApp-Gruppe einfügt.
   User-Agent. Ein `requests`/`urllib`-Abruf funktioniert NICHT.
 - **Läuft auf dem Rechner des Nutzers**, nicht in der Cloud-/CI-Umgebung (die hat
   keinen Internetzugang und keinen Browser mit Netzzugriff).
-- **Selektoren sind noch Best-Guess** (siehe Kalibrierung unten): Die echte
-  Seitenstruktur konnte beim Aufsetzen nicht eingesehen werden.
+- **Selektoren sind an das echte Markup kalibriert** (Stand: getestet gegen
+  eine reale Seiten-Kopie mit 10 Veranstaltungen). Eine generische Datums-
+  Heuristik bleibt als Fallback, falls sich das Markup ändert.
 
 ## Inputs
 
@@ -77,16 +78,26 @@ ohne Bildschirm `OPEN_BROWSER=0` setzen und stattdessen den Pfad aus dem Log
 - Intermediate: `.tmp/events.json`, `.tmp/umm_raw.html`, `.tmp/auswahl.html`
 - Deliverable: die in die WhatsApp-Gruppe eingefügte Nachricht (durch den Nutzer)
 
-## Kalibrierung der Selektoren (Self-Annealing)
+## Selektoren (kalibriert) & Self-Annealing
 
-`parse_events()` verwendet eine generische Heuristik (deutsche Datumsangaben
-finden, umgebenden Block auslesen). Beim ersten echten Lauf:
+Die echte Struktur pro Veranstaltung (`_parse_events_structured`):
 
-1. `.tmp/umm_raw.html` öffnen und die tatsächliche Event-Struktur ansehen.
-2. In `parse_events()` die Container-/Feld-Selektoren an das echte Markup
-   anpassen (z. B. `soup.select(".veranstaltung")` statt der Heuristik).
-3. Mit `--html .tmp/umm_raw.html` gegentesten, bis Titel/Datum/Zeit/Ort stimmen.
-4. Dieses Directive mit den finalen Selektoren + Erkenntnissen aktualisieren.
+| Feld  | Selektor |
+|-------|----------|
+| Item  | `.events-vertical-big__item` |
+| Datum | `.eventstartdate` → `.eventday` `.eventmonth` `.eventyear` |
+| Zeit  | `.eventstarttime` / `.eventendtime` → `.eventhour` `.eventminute` |
+| Titel | `h2.eventtitle > a` (Text + href) |
+| Ort   | `.eventlocation` → `.locationname` (Präfix „Ort:" wird entfernt) |
+| Link  | relativ → `https://www.umm.de` davor |
+
+Falls umm.de das Layout ändert und plötzlich 0 Events kommen (obwohl welche
+sichtbar sind), greift der generische `_parse_events_heuristic`-Fallback. Dann:
+
+1. `.tmp/umm_raw.html` öffnen, neue Struktur ansehen.
+2. Selektoren in `_parse_events_structured` anpassen.
+3. `python execution/scrape_umm_events.py --html .tmp/umm_raw.html` gegentesten.
+4. Diese Tabelle + das Directive aktualisieren.
 
 ## Edge cases & Learnings
 
